@@ -14,6 +14,26 @@ The pattern is a **top-down observer**: the builder doesn't know the verifier ex
 
 ## Quick start
 
+### Pi package install
+
+Install directly from the Zonko AI GitHub repo:
+
+```bash
+pi install git:github.com/zonko-ai/pi-verifier-agent
+```
+
+Restart Pi or run `/reload`. The package loads an installable extension that arms the verifier automatically and asks before each verification run. To skip the confirmation prompt, launch Pi with:
+
+```bash
+PI_VERIFIER_REQUIRE_APPROVAL=0 pi
+```
+
+Remove it with:
+
+```bash
+pi remove git:github.com/zonko-ai/pi-verifier-agent
+```
+
 ### Agentic Installation
 
 Open Claude Code (or any coding agent you like) in this repo:
@@ -25,7 +45,7 @@ Open Claude Code (or any coding agent you like) in this repo:
 Then run:
 
 ```bash
-just v                # boot the generic verifier
+just v                # boot the generic verifier from this checkout
 ```
 
 ### Manual Installation
@@ -146,9 +166,10 @@ The verifier emits a `CONFIDENCE:` line under `STATUS:` on every Report. The gra
 ### Setup
 
 ```bash
-git clone <your-fork-or-this-repo>
-cd the-verifier-agent
-cd apps/verifier && npm install && cd ../..
+git clone https://github.com/zonko-ai/pi-verifier-agent.git
+cd pi-verifier-agent
+npm install
+npm run typecheck
 ```
 
 ### `.env`

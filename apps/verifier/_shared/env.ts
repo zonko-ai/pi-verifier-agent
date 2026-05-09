@@ -41,7 +41,7 @@ export async function loadDotEnv(cwd: string): Promise<LoadResult> {
   try {
     await fs.access(envPath);
   } catch {
-    return { loaded: false, path: envPath, reason: "no .env in cwd" };
+    return { loaded: false, path: envPath };
   }
   try {
     process.loadEnvFile(envPath);

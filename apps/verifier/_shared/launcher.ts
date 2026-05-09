@@ -164,17 +164,28 @@ export async function spawnVerifierChild(opts: SpawnOpts): Promise<SpawnResult> 
     //   (1) /drive E2E test                       [primary]
     //   (2) CI / tmux-based automation
     //   (3) tmux power users                      [incidental]
-    // We create the verifier as a sibling window in the existing tmux
-    // session — same parent tmux process, same observability surface.
-    // `-c <cwd>` makes the new window inherit the builder's cwd.
+    // We create the verifier as a split pane in the existing tmux window —
+    // same tab/window, same parent tmux process, same observability surface.
+    // `-c <cwd>` makes the new pane inherit the builder's cwd.
     // Env propagates via the wrapper script, NOT tmux `-e` flags
     // (those would re-introduce the ARG_MAX blowup we just avoided).
-    await execFileP("tmux", [
-      "new-window",
-      "-n", tmuxSession,
+    const { stdout } = await execFileP("tmux", [
+      "split-window",
+      "-h",
+      "-P",
+      "-F", "#{pane_id}",
       "-c", opts.cwd,
       verifierCommand,
     ]);
+    await fs.writeFile(resolvePaneRefPath(opts.sessionId), stdout.trim(), {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    try {
+      await execFileP("tmux", ["select-layout", "even-horizontal"]);
+    } catch {
+      // best-effort
+    }
     return { tmuxSession, mode: "in-tmux", wrapperPath, stderrLogPath };
   }
 
@@ -195,7 +206,12 @@ export async function spawnVerifierChild(opts: SpawnOpts): Promise<SpawnResult> 
   // The in-tmux branch above leaves the user's existing session config
   // untouched on purpose; only sessions we create get our defaults.
   await applyVerifierTmuxOptions(tmuxSession);
-  await openOsWindowAttachedTo(tmuxSession, opts.settings);
+  try {
+    await openOsWindowAttachedTo(tmuxSession, opts.settings);
+  } catch (err) {
+    await tmuxSwallowMissing(["kill-session", "-t", tmuxSession]).catch(() => undefined);
+    throw err;
+  }
   return { tmuxSession, mode: "new-window", wrapperPath, stderrLogPath };
 }
 
@@ -259,6 +275,13 @@ function buildSpawnWrapper(opts: BuildSpawnWrapperOpts): string {
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) continue;
     exports.push(`export ${k}=${shellSingleQuote(v)}`);
   }
+
+  // Environment fallback for child-mode detection. Pi custom CLI flags are
+  // registered by extensions, so depending solely on --child is brittle when
+  // the verifier is installed globally and loaded alongside the child entry.
+  exports.push(`export PI_VERIFIER_CHILD=1`);
+  exports.push(`export PI_VERIFIER_BUILDER_SESSION=${shellSingleQuote(opts.sessionId)}`);
+  exports.push(`export PI_VERIFIER_AGENT_PATH=${shellSingleQuote(opts.agentPath)}`);
 
   const piArgs = [
     `-e ${shellSingleQuote(opts.verifierEntry)}`,
@@ -380,9 +403,14 @@ async function applyVerifierTmuxOptions(tmuxSession: string): Promise<void> {
 export async function killVerifierChild(sessionId: string): Promise<void> {
   const tmuxSession = `verifier-${sessionId}`;
   if (process.env.TMUX) {
-    // In-tmux mode: kill just the sibling window. The parent tmux session
+    // In-tmux mode: kill just the split pane. The parent tmux session/window
     // (the one the user is in) keeps running.
-    await tmuxSwallowMissing(["kill-window", "-t", tmuxSession]);
+    try {
+      const paneId = (await fs.readFile(resolvePaneRefPath(sessionId), "utf8")).trim();
+      if (paneId) await tmuxSwallowMissing(["kill-pane", "-t", paneId]);
+    } finally {
+      await fs.unlink(resolvePaneRefPath(sessionId)).catch(() => undefined);
+    }
     return;
   }
   // New-OS-window mode: the entire detached session is ours to destroy.
@@ -435,7 +463,7 @@ function shellSingleQuote(value: string): string {
 /**
  * Detect whether a verifier with this session name is already running.
  *
- * In-tmux mode: list windows in the current session; match on name.
+ * In-tmux mode: read the recorded split pane id and verify it still exists.
  * Out-of-tmux mode: ask tmux whether a session by that name exists.
  *
  * Both forms swallow "no server" / "no such session" — those just mean
@@ -444,11 +472,12 @@ function shellSingleQuote(value: string): string {
 async function verifierAlreadyRunning(tmuxSession: string): Promise<boolean> {
   if (process.env.TMUX) {
     try {
-      const { stdout } = await execFileP("tmux", ["list-windows", "-F", "#{window_name}"]);
-      const names = stdout.split("\n").map((s) => s.trim()).filter(Boolean);
-      return names.includes(tmuxSession);
+      const paneId = (await fs.readFile(resolvePaneRefPath(tmuxSession.replace(/^verifier-/, "")), "utf8")).trim();
+      if (!paneId) return false;
+      await execFileP("tmux", ["display-message", "-p", "-t", paneId, "#{pane_id}"]);
+      return true;
     } catch {
-      // No tmux server / not in a session we can list — treat as "not running".
+      // No tmux server / stale pane ref — treat as "not running".
       return false;
     }
   }
@@ -487,7 +516,8 @@ async function tmuxSwallowMissing(args: string[]): Promise<void> {
  *   1. settings.verifier.terminalCommand (template; `{cmd}` ← `tmux attach -t <session>`)
  *   2. macOS auto-detection by $TERM_PROGRAM
  *   3. Linux: $TERMINAL, then known emulators in PATH
- *   4. Fallback: print the manual `tmux attach` instruction (don't error)
+ *   4. Fallback: throw with the manual `tmux attach` instruction so the
+ *      builder surfaces a visible error instead of leaving a headless verifier.
  */
 async function openOsWindowAttachedTo(
   tmuxSession: string,
@@ -503,7 +533,7 @@ async function openOsWindowAttachedTo(
     // (pipes, redirects, env-var expansion). This is the explicit escape
     // hatch — auto-detection tries to use `execFile` everywhere else.
     await execFileP("sh", ["-c", expanded]);
-    return;
+    if (await waitForAttachedClient(tmuxSession)) return;
   }
 
   // 2. macOS dispatch.
@@ -523,9 +553,9 @@ async function openOsWindowAttachedTo(
     if (term && (await tryDispatchMacOS(term, attachCmd, tmuxSession))) {
       return;
     }
-    // Universal fallback: Terminal.app via osascript. Always opens a visible
-    // window so the verifier never runs headless.
-    if (await tryOpenTerminalApp(attachCmd)) {
+    // Universal fallback: Terminal.app via osascript. We only accept it if a
+    // tmux client actually attaches, otherwise we surface a visible error.
+    if (await tryOpenTerminalApp(attachCmd, tmuxSession)) {
       return;
     }
     fallbackInstruction(tmuxSession);
@@ -537,12 +567,12 @@ async function openOsWindowAttachedTo(
     const explicit = process.env.TERMINAL;
     if (explicit && (await commandExists(explicit))) {
       await spawnLinuxEmulator(explicit, attachCmd, tmuxSession);
-      return;
+      if (await waitForAttachedClient(tmuxSession)) return;
     }
     for (const candidate of ["gnome-terminal", "konsole", "kitty", "alacritty", "xterm"]) {
       if (await commandExists(candidate)) {
         await spawnLinuxEmulator(candidate, attachCmd, tmuxSession);
-        return;
+        if (await waitForAttachedClient(tmuxSession)) return;
       }
     }
     fallbackInstruction(tmuxSession);
@@ -600,10 +630,60 @@ async function commandExists(command: string): Promise<boolean> {
  * detached tmux session is already running and usable; we just couldn't
  * pop a window for the user.
  */
-function fallbackInstruction(tmuxSession: string): void {
-  process.stderr.write(
-    `Verifier started in detached tmux session. Attach with: tmux attach -t ${tmuxSession}\n`,
-  );
+function fallbackInstruction(tmuxSession: string): never {
+  const message =
+    `Verifier started in detached tmux session, but no terminal client attached automatically. ` +
+    `Attach manually with: tmux attach -t ${tmuxSession}`;
+  process.stderr.write(`${message}\n`);
+  throw new Error(message);
+}
+
+function resolvePaneRefPath(sessionId: string): string {
+  return path.join(os.tmpdir(), `pi-verifier-${sessionId}.pane`);
+}
+
+async function tryOpenGhosttySplit(attachCmd: string, tmuxSession: string): Promise<boolean> {
+  try {
+    await execFileP("osascript", [
+      "-e",
+      [
+        `tell application "Ghostty" to activate`,
+        `delay 0.1`,
+        `set the clipboard to ${appleScriptString(attachCmd)}`,
+        `tell application "System Events"`,
+        `keystroke "d" using command down`,
+        `delay 0.2`,
+        `keystroke "v" using command down`,
+        `key code 36`,
+        `end tell`,
+      ].join("\n"),
+    ]);
+    return await waitForAttachedClient(tmuxSession);
+  } catch {
+    return false;
+  }
+}
+
+async function waitForAttachedClient(tmuxSession: string, timeoutMs = 2_000): Promise<boolean> {
+  const started = Date.now();
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const { stdout } = await execFileP("tmux", [
+        "list-clients",
+        "-t", tmuxSession,
+        "-F", "#{client_tty}",
+      ]);
+      if (stdout.trim().length > 0) return true;
+    } catch {
+      // No attached client yet, or tmux hasn't registered it yet.
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  return false;
+}
+
+function appleScriptString(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 }
 
 /**
@@ -612,12 +692,9 @@ function fallbackInstruction(tmuxSession: string): void {
  * not installed, etc.), we return false so the caller falls through to the
  * Terminal.app universal fallback.
  *
- * Returns true if dispatch succeeded (no throw), false otherwise. Note: a
- * `true` return only means the spawned command exited 0; some emulators
- * (notably `open -na` against Ghostty) may exit 0 without actually opening a
- * window. That's documented in the SpawnOpts.settings.verifier.terminalCommand
- * escape hatch — set it explicitly if auto-detect doesn't open a window for
- * your emulator.
+ * Returns true only after a tmux client is actually attached to the verifier
+ * session. A dispatch command that exits 0 but leaves the verifier detached is
+ * treated as false so the caller can fall through to the next launch strategy.
  */
 async function tryDispatchMacOS(
   term: string,
@@ -634,7 +711,7 @@ async function tryDispatchMacOS(
              do script "${attachCmd}"
            end tell`,
         ]);
-        return true;
+        return await waitForAttachedClient(tmuxSession);
       case "iTerm.app":
         await execFileP("osascript", [
           "-e",
@@ -644,19 +721,14 @@ async function tryDispatchMacOS(
              tell current session of current window to write text "${attachCmd}"
            end tell`,
         ]);
-        return true;
+        return await waitForAttachedClient(tmuxSession);
       case "ghostty":
       case "Ghostty":
-        // Prefer the `ghostty` CLI binary if available — most reliable across
-        // versions. Falls back to `open -na` against the app bundle, which
-        // works for some Ghostty builds and not others (caller falls through
-        // to Terminal.app on failure either way).
-        if (await commandExists("ghostty")) {
-          await execFileP("ghostty", ["-e", attachCmd]);
-        } else {
-          await execFileP("open", ["-na", "Ghostty", "--args", "-e", attachCmd]);
-        }
-        return true;
+        // Ghostty exposes `new_split` as a keybind action, not a CLI action.
+        // For the same-tab UX, automate the default Cmd+D split and paste the
+        // tmux attach command into the new split. If macOS Accessibility is not
+        // granted, this throws and the caller falls back to Terminal.app.
+        return await tryOpenGhosttySplit(attachCmd, tmuxSession);
       case "WezTerm":
         await execFileP("wezterm", [
           "cli",
@@ -668,7 +740,7 @@ async function tryDispatchMacOS(
           "-t",
           tmuxSession,
         ]);
-        return true;
+        return await waitForAttachedClient(tmuxSession);
       default:
         // Unknown $TERM_PROGRAM (vscode, WarpTerminal, Hyper, Tabby, …).
         // Don't try anything fancy — caller falls through to Terminal.app.
@@ -684,10 +756,10 @@ async function tryDispatchMacOS(
  * run the tmux attach command in it. Always works because Terminal.app is
  * preinstalled and `do script` is a stable AppleScript verb.
  *
- * Returns true on success. Caller falls through to printed instruction
- * only if even this fails (extremely unlikely on a working macOS).
+ * Returns true only after a tmux client attaches. Caller falls through to a
+ * visible error if even Terminal.app fails to attach.
  */
-async function tryOpenTerminalApp(attachCmd: string): Promise<boolean> {
+async function tryOpenTerminalApp(attachCmd: string, tmuxSession: string): Promise<boolean> {
   try {
     await execFileP("osascript", [
       "-e",
@@ -696,7 +768,7 @@ async function tryOpenTerminalApp(attachCmd: string): Promise<boolean> {
          do script "${attachCmd}"
        end tell`,
     ]);
-    return true;
+    return await waitForAttachedClient(tmuxSession);
   } catch {
     return false;
   }

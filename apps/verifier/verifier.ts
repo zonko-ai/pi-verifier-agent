@@ -48,12 +48,12 @@ import type {
   InputEventResult,
   SessionShutdownEvent,
   SessionStartEvent,
-} from "@mariozechner/pi-coding-agent";
-import { CustomEditor } from "@mariozechner/pi-coding-agent";
-import { Text, truncateToWidth, visibleWidth } from "@mariozechner/pi-tui";
+} from "@earendil-works/pi-coding-agent";
+import { CustomEditor } from "@earendil-works/pi-coding-agent";
+import { Text, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import * as crypto from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import * as net from "node:net";
 import * as path from "node:path";
 
@@ -567,7 +567,7 @@ export default function verifierExtension(pi: ExtensionAPI): void {
   pi.on("session_start", async (_event: SessionStartEvent, ctx) => {
     // No-op when the file is loaded standalone (without --child). Lets us
     // share the same extension on the builder PATH without side effects.
-    if (!pi.getFlag("child")) return;
+    if (!isVerifierChild(pi)) return;
 
     state.uiCtx = ctx;
 
@@ -581,8 +581,8 @@ export default function verifierExtension(pi: ExtensionAPI): void {
       ctx.ui.notify(`verifier: ${envResult.reason}`, "warning");
     }
 
-    const builderSession = pi.getFlag("builder-session");
-    const agentPath = pi.getFlag("agent");
+    const builderSession = stringFlagOrEnv(pi, "builder-session", "PI_VERIFIER_BUILDER_SESSION");
+    const agentPath = stringFlagOrEnv(pi, "agent", "PI_VERIFIER_AGENT_PATH");
     if (typeof builderSession !== "string" || builderSession.length === 0) {
       ctx.ui.notify(
         "verifier: missing required flags --builder-session and --agent",
@@ -651,13 +651,30 @@ export default function verifierExtension(pi: ExtensionAPI): void {
 
   // ── session_shutdown: clean up socket + editor ───────────────────────────
   pi.on("session_shutdown", async (_event: SessionShutdownEvent, ctx) => {
-    if (!pi.getFlag("child")) return;
+    if (!isVerifierChild(pi)) return;
     state.shuttingDown = true;
     teardown(ctx);
   });
 }
 
 // ─── Connection management ───────────────────────────────────────────────────
+
+function isVerifierChild(pi: ExtensionAPI): boolean {
+  return Boolean(pi.getFlag("child")) || envFlagEnabled("PI_VERIFIER_CHILD");
+}
+
+function stringFlagOrEnv(pi: ExtensionAPI, flag: string, envName: string): string | undefined {
+  const value = pi.getFlag(flag);
+  if (typeof value === "string" && value.length > 0) return value;
+  const envValue = process.env[envName];
+  return envValue && envValue.length > 0 ? envValue : undefined;
+}
+
+function envFlagEnabled(name: string): boolean {
+  const value = process.env[name];
+  if (!value) return false;
+  return ["1", "true", "yes", "on"].includes(value.toLowerCase());
+}
 
 function connectToParent(pi: ExtensionAPI, ctx: ExtensionContext): void {
   const conn = net.createConnection(state.socketPath);
@@ -798,6 +815,12 @@ function dispatchEnvelope(envelope: Envelope, pi: ExtensionAPI, ctx: ExtensionCo
   }
 }
 
+function resolvePromptPath(cwd: string, agentPath: string): string {
+  const projectPath = path.join(cwd, ".pi", "verifier", "prompts", "verify_on_stop.md");
+  if (existsSync(projectPath)) return projectPath;
+  return path.join(path.dirname(path.dirname(agentPath)), "prompts", "verify_on_stop.md");
+}
+
 function handleBuilderEvent(
   envelope: BuilderEvent,
   pi: ExtensionAPI,
@@ -847,13 +870,7 @@ function handleBuilderEvent(
       requestStatusRender(ctx);
 
       // Fire the verify_on_stop user prompt.
-      const promptPath = path.join(
-        ctx.cwd,
-        ".pi",
-        "verifier",
-        "prompts",
-        "verify_on_stop.md",
-      );
+      const promptPath = resolvePromptPath(ctx.cwd, state.agentPath);
       let template: string;
       try {
         template = readFileSync(promptPath, "utf-8");

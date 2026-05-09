@@ -88,9 +88,12 @@ tmp/
 temp/
 *.tsbuildinfo
 
-# Verifier runtime artifacts
+# Verifier/runtime-local artifacts
 .pi/state/
 .pi/agent-sessions/
+.pi/suggester/
+.pi/agents/
+.pi/taskplane.json
 /tmp/pi-verifier/
 
 deep_docs/

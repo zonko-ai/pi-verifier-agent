@@ -48,7 +48,7 @@ the-verifier-agent/
 If any of these are missing, stop and instruct the user before continuing.
 
 1. Check `node`: `command -v node && node --version`. Need ≥ 20. If missing → `brew install node` (macOS) or use a Node version manager (nvm, fnm, volta).
-2. Check `pi`: `command -v pi && pi --version`. The Pi Coding Agent CLI. If missing → `npm install -g @mariozechner/pi-coding-agent` (or the user's preferred install path; consult [Pi Coding Agent docs](https://github.com/mariozechner/pi-coding-agent)).
+2. Check `pi`: `command -v pi && pi --version`. The Pi Coding Agent CLI. If missing → `npm install -g @earendil-works/pi-coding-agent` (or the user's preferred install path; consult [Pi Coding Agent docs](https://github.com/earendil-works/pi-coding-agent)).
 3. Check `tmux`: `command -v tmux && tmux -V`. Need 3.x+. If missing → `brew install tmux` (macOS) or `apt install tmux` (Debian/Ubuntu).
 
 Stop and report each missing critical dep separately so the user can install incrementally.
@@ -63,7 +63,7 @@ Stop and report each missing critical dep separately so the user can install inc
 
 ### Step 4 — Install TypeScript dependencies
 
-6. Run `cd apps/verifier && npm install`. This installs `@mariozechner/pi-coding-agent`, `@mariozechner/pi-tui`, `typebox`, `typescript`, `@types/node` into `apps/verifier/node_modules/`.
+6. Run `cd apps/verifier && npm install`. This installs `@earendil-works/pi-coding-agent`, `@earendil-works/pi-tui`, `typebox`, `typescript`, `@types/node` into `apps/verifier/node_modules/`.
 
 ### Step 5 — Verify configuration files
 

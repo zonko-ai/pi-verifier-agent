@@ -1,0 +1,7 @@
+{
+  "extends": "./apps/verifier/tsconfig.json",
+  "compilerOptions": {
+    "noEmit": true
+  },
+  "include": ["apps/verifier/**/*.ts", "extensions/**/*.ts"]
+}

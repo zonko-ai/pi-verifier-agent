@@ -25,7 +25,7 @@ import { promisify } from "node:util";
 
 const execFileP = promisify(execFile);
 
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@mariozechner/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   BuilderInputEditor,
   type ConnectionPhase as FooterConnectionPhase,
@@ -113,7 +113,7 @@ interface VerifiableState {
 }
 
 /** How long to wait for the verifier child's `hello` before surfacing a diagnostic. */
-const SPAWN_HELLO_TIMEOUT_MS = 3000;
+const SPAWN_HELLO_TIMEOUT_MS = 45_000;
 
 export default function verifiable(pi: ExtensionAPI): void {
   const state: VerifiableState = {
@@ -172,6 +172,8 @@ export default function verifiable(pi: ExtensionAPI): void {
   // ─── Lifecycle wiring ─────────────────────────────────────────────────
 
   pi.on("session_start", async (_event, ctx) => {
+    if (isVerifierChild(pi)) return;
+
     state.sessionId = ctx.sessionManager.getSessionId();
 
     // Resolve the session JSONL path once. Used by start/stop event handlers
@@ -241,11 +243,10 @@ export default function verifiable(pi: ExtensionAPI): void {
       }
     }
 
-    if (pi.getFlag("verifiable")) {
-      // Don't await — let the spawn happen in background. Failures are
-      // surfaced via footer + notify; we don't want session_start to block.
-      void attach(ctx);
-    }
+    // Global install behaves like a stop hook: arm the UI/status now, but
+    // don't spawn the verifier until the builder finishes a task. That keeps
+    // idle sessions quiet and makes verification line up exactly with
+    // `agent_end` rather than session startup.
   });
 
   // Track the source of the most recent input so before_agent_start can
@@ -254,6 +255,8 @@ export default function verifiable(pi: ExtensionAPI): void {
   // does not propagate `source` onto BeforeAgentStartEvent directly, so
   // we capture it here.
   pi.on("input", async (event, _ctx) => {
+    if (isVerifierChild(pi)) return { action: "continue" };
+
     state.injectedNext = event.source === "extension";
     // Capture the user's prompt text for non-extension inputs so we can
     // forward it to the verifier on `start`/`stop`. The verifier uses this
@@ -266,6 +269,8 @@ export default function verifiable(pi: ExtensionAPI): void {
   });
 
   pi.on("before_agent_start", async (_event, _ctx) => {
+    if (isVerifierChild(pi)) return;
+
     try {
       if (state.injectedNext) {
         // Verifier-corrective turn — don't reset loopCount, don't fire
@@ -301,13 +306,14 @@ export default function verifiable(pi: ExtensionAPI): void {
     }
   });
 
-  pi.on("agent_end", async (_event, _ctx) => {
+  pi.on("agent_end", async (_event, ctx) => {
+    if (isVerifierChild(pi)) return;
+
     try {
       // Capture the session-file line count NOW — pi has appended everything
       // for this turn. Slice [turnStartLine..endLine] is exactly this turn.
       const endLine = await currentSessionFileLineCount(state.sessionFilePath);
-
-      sendEnvelope({
+      const stopEnvelope: Envelope = {
         type: "event",
         name: "stop",
         sessionId: state.sessionId,
@@ -316,13 +322,27 @@ export default function verifiable(pi: ExtensionAPI): void {
         userPrompt: state.lastUserPrompt,
         sessionFileStartLine: state.turnStartLine,
         sessionFileEndLine: endLine,
-      });
+      };
+
+      if (shouldRequireVerifierApproval(ctx) && !(await confirmVerifierRun(ctx, stopEnvelope))) {
+        safeNotify(ctx, "verifier skipped for this turn", "info");
+        return;
+      }
+
+      if (!state.attached && shouldAutoAttach(ctx)) {
+        await attach(ctx);
+        await waitForVerifierConnected(SPAWN_HELLO_TIMEOUT_MS);
+      }
+
+      sendEnvelope(stopEnvelope);
     } catch (err) {
       reportEventError(err);
     }
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
+    if (isVerifierChild(pi)) return;
+
     // Restore pi's default editor + footer on shutdown so a subsequent
     // `pi -e ./apps/verifier/verifiable.ts` (without --verifiable) still
     // sees a clean baseline.
@@ -365,11 +385,10 @@ export default function verifiable(pi: ExtensionAPI): void {
         typeof agentNameRaw === "string" && agentNameRaw.length > 0
           ? agentNameRaw
           : "verifier";
-      const agentPath = path.resolve(
-        ctx.cwd,
-        ".pi/verifier/agents",
+      const agentPath = await resolveVerifierAsset(ctx.cwd, runtimeRoot, [
+        "agents",
         `${agentName}.md`,
-      );
+      ]);
 
       // Pull max_loops from the persona before spawning so the builder-side
       // counter matches the verifier's authoritative limit.
@@ -1097,6 +1116,72 @@ export default function verifiable(pi: ExtensionAPI): void {
       return count;
     } catch {
       return 0;
+    }
+  }
+
+  function shouldAutoAttach(ctx: ExtensionContext): boolean {
+    return ctx.hasUI && (Boolean(pi.getFlag("verifiable")) || envFlagEnabled("PI_VERIFIER_AUTO"));
+  }
+
+  function shouldRequireVerifierApproval(ctx: ExtensionContext): boolean {
+    return (
+      ctx.hasUI &&
+      envFlagEnabled("PI_VERIFIER_REQUIRE_APPROVAL") &&
+      (state.attached || shouldAutoAttach(ctx))
+    );
+  }
+
+  async function confirmVerifierRun(
+    ctx: ExtensionContext,
+    envelope: Envelope,
+  ): Promise<boolean> {
+    try {
+      const turnIndex = envelope.type === "event" ? (envelope.turnIndex ?? "—") : "—";
+      return await ctx.ui.confirm(
+        "Run verifier?",
+        `Run verifier for turn ${turnIndex}? It may send corrective feedback back into this session.`,
+      );
+    } catch {
+      return false;
+    }
+  }
+
+  async function waitForVerifierConnected(timeoutMs: number): Promise<boolean> {
+    if (state.verifierConn && state.phase === "connected") return true;
+    const started = Date.now();
+    while (Date.now() - started < timeoutMs) {
+      if (state.verifierConn && state.phase === "connected") return true;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    return false;
+  }
+
+  function isVerifierChild(api: ExtensionAPI): boolean {
+    return Boolean(api.getFlag("child")) || envFlagEnabled("PI_VERIFIER_CHILD");
+  }
+
+  function envFlagEnabled(name: string): boolean {
+    const value = process.env[name];
+    if (!value) return false;
+    return ["1", "true", "yes", "on"].includes(value.toLowerCase());
+  }
+
+  async function resolveVerifierAsset(
+    cwd: string,
+    runtimeRoot: string,
+    relativeParts: string[],
+  ): Promise<string> {
+    const projectPath = path.resolve(cwd, ".pi", "verifier", ...relativeParts);
+    if (await fileExists(projectPath)) return projectPath;
+    return path.resolve(runtimeRoot, ".pi", "verifier", ...relativeParts);
+  }
+
+  async function fileExists(filePath: string): Promise<boolean> {
+    try {
+      await fs.access(filePath);
+      return true;
+    } catch {
+      return false;
     }
   }
 
